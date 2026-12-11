@@ -2458,16 +2458,27 @@ function offsetDaysISO(deltaDays, baseIso = null) {
   return formatLocalISO(base);
 }
 
+function parseAnyDate(val) {
+  if (!val) return null;
+  const s = String(val).trim();
+  if (!s) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return new Date(s + 'T12:00:00');
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? null : d;
+}
+
 function diffDaysFromToday(isoStr) {
   if (!isoStr) return 999;
+  const d = parseAnyDate(isoStr);
+  if (!d) return 999;
   const t = new Date(todayISO() + 'T12:00:00');
-  const d = new Date(isoStr + 'T12:00:00');
   return Math.round((d - t) / 86400000);
 }
 
 function toJalali(isoStr) {
   try {
-    const d = isoStr ? new Date(isoStr + (isoStr.length === 10 ? 'T12:00:00' : '')) : new Date();
+    const d = isoStr ? parseAnyDate(isoStr) : new Date();
+    if (!d) return '—';
     return new Intl.DateTimeFormat('fa-IR', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
   } catch (e) {
     return isoStr || '';
@@ -7461,7 +7472,7 @@ function confirmFactoryReset() {
 
 // ==================== AUTH, PAYMENT REQUEST & ADMIN APPROVAL ENGINE ====================
 // 👇 لینک وب‌اپ Google Apps Script خود را بعد از Deploy در گوگل شیت، اینجا داخل گیومه قرار دهید:
-const GOOGLE_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbyLROw3kcgUxpRZ7fSTPAWOYevkgujvJqhjA7ltfFmKMpJs7BCGqY0w7SVbPn3sTxt5QA/exec';
+const GOOGLE_SCRIPT_URL = '';
 
 const AUTH_STORAGE_KEY = 'sk_farm_pro_auth_v1';
 const ADMIN_PASS_SESSION_KEY = 'sk_farm_pro_adm_p_v1';
