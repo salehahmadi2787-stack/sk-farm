@@ -2316,6 +2316,8 @@ body.auth-locked #auth-screen { display: flex; }
           <p class="text-xs text-[var(--text-muted)]">درخواست‌های عضویت جدید را بررسی کنید، فیش پرداختی کاربران را چک کرده و با یک کلیک دسترسی ورود آن‌ها را فعال یا رد نمایید.</p>
         </div>
         <div class="flex items-center gap-2 flex-wrap">
+          <span id="adm-cloud-badge" class="badge-warn">💾 حالت محلی (لینک گوگل شیت تنظیم نشده)</span>
+          <button onclick="syncAdminFromCloud(true)" class="btn-soft">🔄 بروزرسانی درخواست‌ها</button>
           <button onclick="openAdminAddUserModal()" class="btn-primary">➕ افزودن دستی کاربر فعال</button>
           <button onclick="logoutUser()" class="btn-soft">🔐 مشاهده صفحه ورود کاربران</button>
         </div>
@@ -7458,7 +7460,42 @@ function confirmFactoryReset() {
 }
 
 // ==================== AUTH, PAYMENT REQUEST & ADMIN APPROVAL ENGINE ====================
+// 👇 لینک وب‌اپ Google Apps Script خود را بعد از Deploy در گوگل شیت، اینجا داخل گیومه قرار دهید:
+const GOOGLE_SCRIPT_URL = '';
+
 const AUTH_STORAGE_KEY = 'sk_farm_pro_auth_v1';
+const ADMIN_PASS_SESSION_KEY = 'sk_farm_pro_adm_p_v1';
+let adminSessionPass = '';
+
+function isCloudEnabled() {
+  return typeof GOOGLE_SCRIPT_URL === 'string' && GOOGLE_SCRIPT_URL.trim().startsWith('https://script.google.com/');
+}
+
+async function callCloudApi(payload) {
+  if (!isCloudEnabled()) return null;
+  const res = await fetch(GOOGLE_SCRIPT_URL.trim(), {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) throw new Error('خطای ارتباط با سرور گوگل شیت (' + res.status + ')');
+  const data = await res.json();
+  return data;
+}
+
+function saveAdminSessionPass(p) {
+  adminSessionPass = p || '';
+  try {
+    if (adminSessionPass) sessionStorage.setItem(ADMIN_PASS_SESSION_KEY, adminSessionPass);
+    else sessionStorage.removeItem(ADMIN_PASS_SESSION_KEY);
+  } catch (e) {}
+}
+
+function loadAdminSessionPass() {
+  try {
+    adminSessionPass = sessionStorage.getItem(ADMIN_PASS_SESSION_KEY) || '';
+  } catch (e) {}
+}
 
 function createDefaultAuthState() {
   return {
@@ -7472,6 +7509,7 @@ function createDefaultAuthState() {
       yearly: { id: 'yearly', name: 'اشتراک ۱ ساله (به‌صرفه)', days: 365, price: 14000000 }
     },
     currentUserId: null, // 'admin' or user.id
+    currentUserObj: null,
     users: []
   };
 }
@@ -7479,6 +7517,7 @@ function createDefaultAuthState() {
 var authState = createDefaultAuthState();
 
 function loadAuthState() {
+  loadAdminSessionPass();
   try {
     const raw = localStorage.getItem(AUTH_STORAGE_KEY);
     if (raw) {
@@ -7510,7 +7549,47 @@ function getCurrentUser() {
   if (authState.currentUserId === 'admin') {
     return { id: 'admin', name: 'مدیر کل سامانه', role: 'admin' };
   }
-  return authState.users.find(u => u.id === authState.currentUserId) || null;
+  return authState.currentUserObj || authState.users.find(u => u.id === authState.currentUserId) || null;
+}
+
+function applyCloudPublicConfig(cfg) {
+  if (!cfg) return;
+  if (cfg.paymentCard) authState.paymentCard = cfg.paymentCard;
+  if (cfg.paymentOwner) authState.paymentOwner = cfg.paymentOwner;
+  if (cfg.plans) authState.plans = cfg.plans;
+  saveAuthState();
+  renderAuthScreen();
+}
+
+async function fetchCloudPublicConfig() {
+  if (!isCloudEnabled()) return;
+  try {
+    const res = await callCloudApi({ action: 'public_config' });
+    if (res && res.ok && res.config) applyCloudPublicConfig(res.config);
+  } catch (e) {}
+}
+
+async function syncAdminFromCloud(showMsg = false) {
+  if (!isCloudEnabled() || !isCurrentUserAdmin()) {
+    if (showMsg && !isCloudEnabled()) showToast('لینک گوگل شیت (GOOGLE_SCRIPT_URL) در فایل تنظیم نشده است.');
+    return;
+  }
+  const pass = adminSessionPass || authState.adminPassword;
+  try {
+    if (showMsg) showToast('در حال دریافت لیست درخواست‌ها از گوگل شیت...');
+    const res = await callCloudApi({ action: 'admin_list', adminPass: pass });
+    if (res && res.ok) {
+      authState.users = Array.isArray(res.users) ? res.users : [];
+      if (res.config) applyCloudPublicConfig(res.config);
+      saveAuthState();
+      renderAdminPanel();
+      if (showMsg) showToast(`لیست کاربران از گوگل شیت بروزرسانی شد (${fmtNum(authState.users.length)} کاربر).`);
+    } else if (res && res.error) {
+      if (showMsg) showToast(res.error);
+    }
+  } catch (e) {
+    if (showMsg) showToast('خطا در اتصال به گوگل شیت. اتصال اینترنت و لینک وب‌اپ را بررسی کنید.');
+  }
 }
 
 function showAuthMsg(html, tone = 'info') {
@@ -7578,10 +7657,12 @@ function applyAuthGate() {
       if (rem >= 0) isAllowed = true;
       else {
         authState.currentUserId = null;
+        authState.currentUserObj = null;
         saveAuthState();
       }
     } else {
       authState.currentUserId = null;
+      authState.currentUserObj = null;
       saveAuthState();
     }
   }
@@ -7604,32 +7685,13 @@ function applyAuthGate() {
 
   if (isAllowed) {
     renderAll();
+    if (isCurrentUserAdmin() && isCloudEnabled()) syncAdminFromCloud(false);
+  } else {
+    fetchCloudPublicConfig();
   }
 }
 
-function submitLogin() {
-  const uRaw = normalizePhone(document.getElementById('login-user')?.value || '');
-  const pass = String(document.getElementById('login-pass')?.value || '').trim();
-  if (!uRaw || !pass) return showAuthMsg('لطفاً نام کاربری (یا شماره موبایل) و رمز عبور را وارد کنید.', 'err');
-
-  // Admin login
-  if (uRaw.toLowerCase() === String(authState.adminUsername || 'admin').toLowerCase()) {
-    if (pass === String(authState.adminPassword)) {
-      authState.currentUserId = 'admin';
-      saveAuthState();
-      hideAuthMsg();
-      applyAuthGate();
-      showToast('خوش آمدید مدیر کل! پنل مدیریت کاربران در منوی سمت راست فعال است.');
-      return;
-    }
-    return showAuthMsg('رمز عبور مدیر کل اشتباه است.', 'err');
-  }
-
-  const user = authState.users.find(x => normalizePhone(x.phone) === uRaw);
-  if (!user || user.password !== pass) {
-    return showAuthMsg('شماره موبایل یا رمز عبور اشتباه است. اگر تازه ثبت‌نام کرده‌اید، از تب «پیگیری و ثبت فیش» وضعیت خود را ببینید.', 'err');
-  }
-
+function handleUserStatusOnLogin(user) {
   if (user.status === 'pending_payment') {
     showAuthMsg(`⏳ حساب شما در <strong>انتظار پرداخت</strong> است. لطفاً مبلغ <strong>${fmtNum(user.amount)} تومان</strong> را واریز کرده و از تب «پیگیری و ثبت فیش» کد پیگیری را ثبت کنید تا مدیر تأیید نماید.`, 'warn');
     return;
@@ -7649,6 +7711,7 @@ function submitLogin() {
       return;
     }
     authState.currentUserId = user.id;
+    authState.currentUserObj = user;
     saveAuthState();
     hideAuthMsg();
     applyAuthGate();
@@ -7656,7 +7719,56 @@ function submitLogin() {
   }
 }
 
-function submitRegisterRequest() {
+async function submitLogin() {
+  const uRaw = normalizePhone(document.getElementById('login-user')?.value || '');
+  const pass = String(document.getElementById('login-pass')?.value || '').trim();
+  if (!uRaw || !pass) return showAuthMsg('لطفاً نام کاربری (یا شماره موبایل) و رمز عبور را وارد کنید.', 'err');
+
+  if (isCloudEnabled()) {
+    showAuthMsg('⏳ در حال بررسی اطلاعات ورود...', 'info');
+    try {
+      const res = await callCloudApi({ action: 'login', username: uRaw, password: pass });
+      if (!res || !res.ok) return showAuthMsg((res && res.error) || 'نام کاربری یا رمز عبور اشتباه است.', 'err');
+      if (res.config) applyCloudPublicConfig(res.config);
+      if (res.role === 'admin') {
+        authState.currentUserId = 'admin';
+        authState.currentUserObj = null;
+        saveAdminSessionPass(pass);
+        saveAuthState();
+        hideAuthMsg();
+        applyAuthGate();
+        showToast('خوش آمدید مدیر کل! درخواست‌ها به‌صورت آنلاین از گوگل شیت همگام می‌شوند.');
+        return;
+      }
+      if (res.user) return handleUserStatusOnLogin(res.user);
+    } catch (e) {
+      return showAuthMsg('خطا در اتصال به سرور گوگل شیت. اتصال اینترنت را بررسی کنید.', 'err');
+    }
+  }
+
+  // Local fallback mode
+  if (uRaw.toLowerCase() === String(authState.adminUsername || 'admin').toLowerCase()) {
+    if (pass === String(authState.adminPassword)) {
+      authState.currentUserId = 'admin';
+      authState.currentUserObj = null;
+      saveAdminSessionPass(pass);
+      saveAuthState();
+      hideAuthMsg();
+      applyAuthGate();
+      showToast('خوش آمدید مدیر کل! پنل مدیریت کاربران در منوی سمت راست فعال است.');
+      return;
+    }
+    return showAuthMsg('رمز عبور مدیر کل اشتباه است.', 'err');
+  }
+
+  const user = authState.users.find(x => normalizePhone(x.phone) === uRaw);
+  if (!user || user.password !== pass) {
+    return showAuthMsg('شماره موبایل یا رمز عبور اشتباه است. اگر تازه ثبت‌نام کرده‌اید، از تب «پیگیری و ثبت فیش» وضعیت خود را ببینید.', 'err');
+  }
+  handleUserStatusOnLogin(user);
+}
+
+async function submitRegisterRequest() {
   const name = (document.getElementById('reg-name')?.value || '').trim();
   const farmName = (document.getElementById('reg-farm')?.value || '').trim();
   const phone = normalizePhone(document.getElementById('reg-phone')?.value || '');
@@ -7667,11 +7779,35 @@ function submitRegisterRequest() {
   if (!name || !farmName) return showAuthMsg('لطفاً نام و نام دامداری را وارد کنید.', 'err');
   if (phone.length < 10) return showAuthMsg('شماره موبایل معتبر (مثلاً 09123456789) وارد کنید.', 'err');
   if (password.length < 4) return showAuthMsg('رمز عبور باید حداقل ۴ کاراکتر باشد.', 'err');
+
+  const plan = authState.plans[planId] || authState.plans.monthly;
+
+  if (isCloudEnabled()) {
+    showAuthMsg('⏳ در حال ارسال درخواست عضویت به سرور...', 'info');
+    try {
+      const res = await callCloudApi({
+        action: 'register', name, farmName, phone, password, planId, receiptCode
+      });
+      if (!res || !res.ok) return showAuthMsg((res && res.error) || 'خطا در ثبت درخواست.', 'err');
+      ['reg-name', 'reg-farm', 'reg-phone', 'reg-pass', 'reg-receipt'].forEach(id => {
+        const el = document.getElementById(id); if (el) el.value = '';
+      });
+      if (res.status === 'pending_approval') {
+        showAuthMsg(`✅ درخواست عضویت و کد پیگیری پرداخت (<strong>${escapeHtml(receiptCode)}</strong>) ثبت و برای مدیر ارسال شد! پس از تأیید مدیر، دسترسی ورود شما فعال می‌شود.`, 'ok');
+      } else {
+        showAuthMsg(`📨 درخواست شما ثبت شد! لطفاً مبلغ <strong>${fmtNum(plan.price)} تومان</strong> را به شماره کارت <strong>${escapeHtml(authState.paymentCard)}</strong> واریز کرده و در تب «پیگیری و ثبت فیش» کد پیگیری را وارد نمایید.`, 'info');
+      }
+      return;
+    } catch (e) {
+      return showAuthMsg('خطا در اتصال به سرور گوگل شیت. لطفاً دوباره تلاش کنید.', 'err');
+    }
+  }
+
+  // Local fallback mode
   if (phone.toLowerCase() === String(authState.adminUsername).toLowerCase() || authState.users.some(u => normalizePhone(u.phone) === phone)) {
     return showAuthMsg('این شماره موبایل قبلاً ثبت شده است. از تب «پیگیری و ثبت فیش» وضعیت خود را بررسی کنید.', 'warn');
   }
 
-  const plan = authState.plans[planId] || authState.plans.monthly;
   const status = receiptCode ? 'pending_approval' : 'pending_payment';
   authState.users.unshift({
     id: 'usr_' + Date.now(),
@@ -7702,18 +7838,9 @@ function submitRegisterRequest() {
   }
 }
 
-function checkRequestStatus() {
-  const phone = normalizePhone(document.getElementById('track-phone')?.value || '');
+function renderTrackResultBox(u) {
   const box = document.getElementById('track-result-box');
-  if (!phone || !box) return showAuthMsg('شماره موبایل خود را وارد کنید.', 'err');
-  hideAuthMsg();
-
-  const u = authState.users.find(x => normalizePhone(x.phone) === phone);
-  if (!u) {
-    box.classList.add('hidden');
-    return showAuthMsg('درخواستی با این شماره موبایل پیدا نشد.', 'err');
-  }
-
+  if (!box) return;
   const plan = authState.plans[u.planId] || authState.plans.monthly;
   const statusHtml = u.status === 'approved'
     ? `<span class="badge-ok">✅ تأییدشده و فعال (تا ${toJalali(u.expiresAt)})</span>`
@@ -7738,17 +7865,63 @@ function checkRequestStatus() {
         <label class="block font-bold">ثبت یا ویرایش کد پیگیری پرداخت (کارت‌به‌کارت به ${escapeHtml(authState.paymentCard)}):</label>
         <div class="flex gap-2">
           <input id="track-receipt-inp" type="text" dir="ltr" value="${escapeHtml(u.receiptCode || '')}" class="sk-input flex-1 text-left font-mono" placeholder="شماره پیگیری / ۴ رقم آخر کارت">
-          <button onclick="submitTrackReceipt('${u.id}')" class="btn-primary !text-xs shrink-0">ثبت فیش پرداخت</button>
+          <button onclick="submitTrackReceipt('${escapeHtml(u.phone)}')" class="btn-primary !text-xs shrink-0">ثبت فیش پرداخت</button>
         </div>
       </div>
     ` : `<button onclick="switchAuthTab('login'); document.getElementById('login-user').value='${escapeHtml(u.phone)}';" class="btn-primary !text-xs">🔑 رفتن به صفحه ورود</button>`}
   `;
 }
 
-function submitTrackReceipt(userId) {
-  const u = authState.users.find(x => x.id === userId);
+async function checkRequestStatus() {
+  const phone = normalizePhone(document.getElementById('track-phone')?.value || '');
+  const box = document.getElementById('track-result-box');
+  if (!phone || !box) return showAuthMsg('شماره موبایل خود را وارد کنید.', 'err');
+  hideAuthMsg();
+
+  if (isCloudEnabled()) {
+    showAuthMsg('⏳ در حال استعلام وضعیت از سرور...', 'info');
+    try {
+      const res = await callCloudApi({ action: 'status', phone });
+      hideAuthMsg();
+      if (!res || !res.ok || !res.user) {
+        box.classList.add('hidden');
+        return showAuthMsg((res && res.error) || 'درخواستی با این شماره موبایل پیدا نشد.', 'err');
+      }
+      if (res.config) applyCloudPublicConfig(res.config);
+      renderTrackResultBox(res.user);
+      return;
+    } catch (e) {
+      return showAuthMsg('خطا در اتصال به سرور گوگل شیت.', 'err');
+    }
+  }
+
+  const u = authState.users.find(x => normalizePhone(x.phone) === phone);
+  if (!u) {
+    box.classList.add('hidden');
+    return showAuthMsg('درخواستی با این شماره موبایل پیدا نشد.', 'err');
+  }
+  renderTrackResultBox(u);
+}
+
+async function submitTrackReceipt(phone) {
   const code = faDigitsToEn((document.getElementById('track-receipt-inp')?.value || '').trim());
-  if (!u || !code) return showAuthMsg('لطفاً کد پیگیری پرداخت را وارد کنید.', 'err');
+  if (!phone || !code) return showAuthMsg('لطفاً کد پیگیری پرداخت را وارد کنید.', 'err');
+
+  if (isCloudEnabled()) {
+    showAuthMsg('⏳ در حال ثبت کد پیگیری پرداخت...', 'info');
+    try {
+      const res = await callCloudApi({ action: 'submit_receipt', phone, receiptCode: code });
+      if (!res || !res.ok) return showAuthMsg((res && res.error) || 'خطا در ثبت فیش.', 'err');
+      if (res.user) renderTrackResultBox(res.user);
+      showAuthMsg('✅ کد پیگیری پرداخت ثبت شد و درخواست شما برای تأیید نهایی به پنل مدیر ارسال گردید.', 'ok');
+      return;
+    } catch (e) {
+      return showAuthMsg('خطا در اتصال به سرور گوگل شیت.', 'err');
+    }
+  }
+
+  const u = authState.users.find(x => normalizePhone(x.phone) === normalizePhone(phone));
+  if (!u) return showAuthMsg('کاربر یافت نشد.', 'err');
   u.receiptCode = code;
   u.status = 'pending_approval';
   u.rejectReason = '';
@@ -7759,6 +7932,8 @@ function submitTrackReceipt(userId) {
 
 function logoutUser() {
   authState.currentUserId = null;
+  authState.currentUserObj = null;
+  saveAdminSessionPass('');
   saveAuthState();
   if (currentTab === 'admin') currentTab = 'dashboard';
   applyAuthGate();
@@ -7768,6 +7943,17 @@ function logoutUser() {
 
 // ==================== ADMIN PANEL RENDER & ACTIONS ====================
 function renderAdminPanel() {
+  const cloudBadge = document.getElementById('adm-cloud-badge');
+  if (cloudBadge) {
+    if (isCloudEnabled()) {
+      cloudBadge.className = 'badge-ok';
+      cloudBadge.textContent = '☁️ متصل به گوگل شیت (آنلاین)';
+    } else {
+      cloudBadge.className = 'badge-warn';
+      cloudBadge.textContent = '💾 حالت محلی (لینک گوگل شیت تنظیم نشده)';
+    }
+  }
+
   const users = authState.users || [];
   const pendingCnt = users.filter(u => u.status === 'pending_approval' || u.status === 'pending_payment').length;
   const activeUsers = users.filter(u => u.status === 'approved' && (!u.expiresAt || diffDaysFromToday(u.expiresAt) >= 0));
@@ -7785,7 +7971,6 @@ function renderAdminPanel() {
   setTxt('adm-kpi-active', `${fmtNum(activeUsers.length)} کاربر`);
   setTxt('adm-kpi-revenue', `${fmtNum(Math.round(revSum))} تومان`);
 
-  // Settings inputs
   const setVal = (id, v) => { const el = document.getElementById(id); if (el && document.activeElement !== el) el.value = v ?? ''; };
   setVal('adm-cfg-card', authState.paymentCard);
   setVal('adm-cfg-owner', authState.paymentOwner);
@@ -7793,7 +7978,6 @@ function renderAdminPanel() {
   setVal('adm-cfg-p3', authState.plans.quarterly.price);
   setVal('adm-cfg-p12', authState.plans.yearly.price);
 
-  // Table
   const tbody = document.getElementById('adm-users-tbody');
   if (!tbody) return;
   const q = faDigitsToEn((document.getElementById('adm-search')?.value || '').trim()).toLowerCase();
@@ -7848,8 +8032,17 @@ function renderAdminPanel() {
       }).join('');
 }
 
-function adminApproveUser(userId) {
+async function adminApproveUser(userId) {
   if (!isCurrentUserAdmin()) return;
+  if (isCloudEnabled()) {
+    try {
+      const res = await callCloudApi({ action: 'admin_approve', adminPass: adminSessionPass || authState.adminPassword, userId });
+      if (!res || !res.ok) return showToast((res && res.error) || 'خطا در تأیید کاربر.');
+      await syncAdminFromCloud(false);
+      showToast('حساب کاربر در گوگل شیت تأیید و فعال شد.');
+      return;
+    } catch (e) { return showToast('خطا در اتصال به گوگل شیت.'); }
+  }
   const u = authState.users.find(x => x.id === userId);
   if (!u) return;
   const plan = authState.plans[u.planId] || authState.plans.monthly;
@@ -7862,8 +8055,17 @@ function adminApproveUser(userId) {
   showToast(`حساب «${u.name}» تأیید و برای ${fmtNum(plan.days)} روز فعال شد.`);
 }
 
-function adminExtendUser(userId, extraDays = 30) {
+async function adminExtendUser(userId, extraDays = 30) {
   if (!isCurrentUserAdmin()) return;
+  if (isCloudEnabled()) {
+    try {
+      const res = await callCloudApi({ action: 'admin_extend', adminPass: adminSessionPass || authState.adminPassword, userId, days: extraDays });
+      if (!res || !res.ok) return showToast((res && res.error) || 'خطا در تمدید.');
+      await syncAdminFromCloud(false);
+      showToast(`اشتراک کاربر به مدت ${fmtNum(extraDays)} روز در گوگل شیت تمدید شد.`);
+      return;
+    } catch (e) { return showToast('خطا در اتصال به گوگل شیت.'); }
+  }
   const u = authState.users.find(x => x.id === userId);
   if (!u) return;
   const base = u.expiresAt && diffDaysFromToday(u.expiresAt) > 0 ? u.expiresAt : todayISO();
@@ -7893,19 +8095,39 @@ function openRejectUserModal(userId) {
   `);
 }
 
-function confirmRejectUser(userId) {
+async function confirmRejectUser(userId) {
+  const reason = (document.getElementById('rej-reason-inp')?.value || '').trim();
+  if (isCloudEnabled()) {
+    try {
+      const res = await callCloudApi({ action: 'admin_reject', adminPass: adminSessionPass || authState.adminPassword, userId, reason });
+      if (!res || !res.ok) return showToast((res && res.error) || 'خطا در ثبت.');
+      closeModal();
+      await syncAdminFromCloud(false);
+      showToast('دسترسی کاربر رد/مسدود شد.');
+      return;
+    } catch (e) { return showToast('خطا در اتصال به گوگل شیت.'); }
+  }
   const u = authState.users.find(x => x.id === userId);
   if (!u) return;
   u.status = 'rejected';
-  u.rejectReason = (document.getElementById('rej-reason-inp')?.value || '').trim();
+  u.rejectReason = reason;
   saveAuthState();
   closeModal();
   renderAdminPanel();
   showToast(`دسترسی کاربر «${u.name}» رد/مسدود شد.`);
 }
 
-function adminDeleteUser(userId) {
+async function adminDeleteUser(userId) {
   if (!isCurrentUserAdmin()) return;
+  if (isCloudEnabled()) {
+    try {
+      const res = await callCloudApi({ action: 'admin_delete', adminPass: adminSessionPass || authState.adminPassword, userId });
+      if (!res || !res.ok) return showToast((res && res.error) || 'خطا در حذف.');
+      await syncAdminFromCloud(false);
+      showToast('کاربر از گوگل شیت حذف شد.');
+      return;
+    } catch (e) { return showToast('خطا در اتصال به گوگل شیت.'); }
+  }
   authState.users = authState.users.filter(u => u.id !== userId);
   saveAuthState();
   renderAdminPanel();
@@ -7954,13 +8176,28 @@ function openAdminAddUserModal() {
   `);
 }
 
-function submitAdminAddUser() {
+async function submitAdminAddUser() {
   const name = (document.getElementById('au-name')?.value || '').trim();
   const farmName = (document.getElementById('au-farm')?.value || '').trim() || 'دامداری';
   const phone = normalizePhone(document.getElementById('au-phone')?.value || '');
   const password = String(document.getElementById('au-pass')?.value || '').trim();
   const planId = document.getElementById('au-plan')?.value || 'monthly';
   if (!name || phone.length < 10 || password.length < 4) return showToast('نام، موبایل معتبر و رمز عبور حداقل ۴ رقمی وارد کنید.');
+
+  if (isCloudEnabled()) {
+    try {
+      const res = await callCloudApi({
+        action: 'admin_add_user', adminPass: adminSessionPass || authState.adminPassword,
+        name, farmName, phone, password, planId
+      });
+      if (!res || !res.ok) return showToast((res && res.error) || 'خطا در افزودن کاربر.');
+      closeModal();
+      await syncAdminFromCloud(false);
+      showToast(`کاربر «${name}» در گوگل شیت ایجاد و فعال شد.`);
+      return;
+    } catch (e) { return showToast('خطا در اتصال به گوگل شیت.'); }
+  }
+
   if (authState.users.some(u => normalizePhone(u.phone) === phone)) return showToast('این شماره موبایل قبلاً ثبت شده است.');
   const plan = authState.plans[planId] || authState.plans.monthly;
   authState.users.unshift({
@@ -7984,19 +8221,45 @@ function submitAdminAddUser() {
   showToast(`کاربر «${name}» ایجاد و بلافاصله فعال شد.`);
 }
 
-function saveAdminSettings() {
+async function saveAdminSettings() {
   if (!isCurrentUserAdmin()) return;
-  authState.paymentCard = (document.getElementById('adm-cfg-card')?.value || '').trim() || authState.paymentCard;
-  authState.paymentOwner = (document.getElementById('adm-cfg-owner')?.value || '').trim() || authState.paymentOwner;
+  const paymentCard = (document.getElementById('adm-cfg-card')?.value || '').trim() || authState.paymentCard;
+  const paymentOwner = (document.getElementById('adm-cfg-owner')?.value || '').trim() || authState.paymentOwner;
   const p1 = Number(document.getElementById('adm-cfg-p1')?.value) || 0;
   const p3 = Number(document.getElementById('adm-cfg-p3')?.value) || 0;
   const p12 = Number(document.getElementById('adm-cfg-p12')?.value) || 0;
+  const newPass = (document.getElementById('adm-cfg-pass')?.value || '').trim();
+
+  if (isCloudEnabled()) {
+    try {
+      const res = await callCloudApi({
+        action: 'admin_save_config',
+        adminPass: adminSessionPass || authState.adminPassword,
+        paymentCard, paymentOwner,
+        price_monthly: p1, price_quarterly: p3, price_yearly: p12,
+        newPassword: newPass.length >= 4 ? newPass : ''
+      });
+      if (!res || !res.ok) return showToast((res && res.error) || 'خطا در ذخیره تنظیمات.');
+      if (newPass.length >= 4) {
+        authState.adminPassword = newPass;
+        saveAdminSessionPass(newPass);
+        document.getElementById('adm-cfg-pass').value = '';
+      }
+      if (res.config) applyCloudPublicConfig(res.config);
+      renderAdminPanel();
+      showToast('تنظیمات در گوگل شیت ذخیره شد و برای همه کاربران اعمال گردید.');
+      return;
+    } catch (e) { return showToast('خطا در اتصال به گوگل شیت.'); }
+  }
+
+  authState.paymentCard = paymentCard;
+  authState.paymentOwner = paymentOwner;
   if (p1 > 0) authState.plans.monthly.price = p1;
   if (p3 > 0) authState.plans.quarterly.price = p3;
   if (p12 > 0) authState.plans.yearly.price = p12;
-  const newPass = (document.getElementById('adm-cfg-pass')?.value || '').trim();
   if (newPass.length >= 4) {
     authState.adminPassword = newPass;
+    saveAdminSessionPass(newPass);
     document.getElementById('adm-cfg-pass').value = '';
   }
   saveAuthState();
